@@ -1615,13 +1615,24 @@ class App(BaseTk):
                                           if n else "No action items found.", text_color=GREEN)
 
     # ----------------------------------------------------------------- file worker
-    def _model(self, name):
+    def _model(self, name, on_download=None):
+        """Return the speech model `name`, loading it if needed.
+
+        A model already on disk is loaded without going online. Otherwise faster-whisper asks
+        huggingface.co for updates on every load, which adds seconds and fails without internet.
+        Only a model that has never been downloaded goes online; `on_download` is called first so
+        the interface can say so."""
         from faster_whisper import WhisperModel
 
         with self.model_lock:
             if name not in self.models:
-                self.models[name] = WhisperModel(name, device="cpu", compute_type="int8",
-                                                 cpu_threads=os.cpu_count() or 4)
+                kw = dict(device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+                try:
+                    self.models[name] = WhisperModel(name, local_files_only=True, **kw)
+                except Exception:
+                    if on_download:
+                        on_download(name)
+                    self.models[name] = WhisperModel(name, **kw)
             self.model_used[name] = time.time()
             return self.models[name]
 
@@ -1672,8 +1683,9 @@ class App(BaseTk):
 
         put = self.events.put
         try:
-            put(("status", f"Loading the {preset['model']} speech model (first use downloads it)...", 2))
-            model = self._model(preset["model"])
+            put(("status", f"Loading the {preset['model']} speech model...", 2))
+            model = self._model(preset["model"], on_download=lambda n: put((
+                "status", f"Downloading the {n} speech model ({MODEL_SIZES.get(n, '')}, one time only)...", 2)))
             if preset["batched"]:
                 model = BatchedInferencePipeline(model)
         except Exception as e:
@@ -2330,7 +2342,7 @@ class App(BaseTk):
         self._save_prefs()
         name = MODELS[label]
         if name not in self.models:
-            self.pill.set("busy", f"Getting {name} ready ({MODEL_SIZES.get(name, '')})")
+            self.pill.set("busy", f"Loading {name}")
         threading.Thread(target=self._preload, daemon=True).start()
 
     def _set_file_model(self, label):
@@ -2352,10 +2364,14 @@ class App(BaseTk):
     def _preload(self):
         name = self._dictation_model_name()
         try:
-            self._model(name)
+            self._model(name, on_download=lambda n: self.events.put(("model_download", n)))
             self.events.put(("model_ready", name, None))
         except Exception as e:
             self.events.put(("model_ready", name, f"{type(e).__name__}: {e}"))
+
+    def _on_model_download(self, name):
+        if not self.dictating:
+            self.pill.set("busy", f"Downloading {name} ({MODEL_SIZES.get(name, '')}, one time)")
 
     def _on_model_ready(self, name, error):
         if error:

@@ -15,6 +15,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
   finishes, the dictation model after 5 idle minutes) instead of staying loaded for as long as the
   app is open. A new setting, "Keep the dictation model in memory", keeps the old behaviour for
   dictation.
+- Speech models already on disk now load without contacting huggingface.co. Before, every load
+  checked online for updates, which added seconds and failed without internet. Only a model that
+  has never been downloaded goes online, and the status then says "Downloading" instead of the
+  old "first use downloads it" shown on every load.
 
 ## [0.1.0] - 2026-12-16
 
