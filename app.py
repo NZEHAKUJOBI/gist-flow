@@ -138,8 +138,14 @@ def when(iso):
     return f"{day} {t:%H:%M}"
 
 
-def load_audio(path, rate=RATE):
-    """Decode any audio/video file to 16 kHz mono float32 (same method as the CLI tool)."""
+class Cancelled(Exception):
+    """The user pressed Stop or Clear while a file was being read."""
+
+
+def load_audio(path, rate=RATE, should_stop=None):
+    """Decode any audio/video file to 16 kHz mono float32.
+
+    `should_stop` is polled between frames so a long file can be abandoned at once."""
     import av
     import numpy as np
 
@@ -147,6 +153,8 @@ def load_audio(path, rate=RATE):
     with av.open(path) as container:
         resampler = av.AudioResampler(format="s16", layout="mono", rate=rate)
         for frame in container.decode(audio=0):
+            if should_stop and should_stop():
+                raise Cancelled()
             for out in resampler.resample(frame):
                 chunks.append(out.to_ndarray().reshape(-1))
         for out in resampler.resample(None):
@@ -154,6 +162,22 @@ def load_audio(path, rate=RATE):
     if not chunks:
         raise ValueError("no audio stream found")
     return np.concatenate(chunks).astype(np.float32) / 32768.0
+
+
+def release_memory():
+    """Collect garbage and hand freed pages back to Windows, so the figure in Task Manager drops."""
+    import gc
+
+    gc.collect()
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        kernel32.SetProcessWorkingSetSize(kernel32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:
+        pass
 
 
 def open_in_explorer(path):
@@ -759,6 +783,7 @@ class App(BaseTk):
 
         self.events = queue.Queue()
         self.models = {}
+        self.model_used = {}                         # model name -> when it was last needed
         self.model_lock = threading.Lock()
         self.jobs, self.selected, self.shown = [], None, 0
         self.worker = None
@@ -1211,7 +1236,7 @@ class App(BaseTk):
         head.pack(fill="x", pady=(0, 4))
         self._section(head, "Queue").pack(side="left")
         self.stop_btn = self._quiet(head, "Stop", self._cancel, text_color=RED, width=52)
-        self._quiet(head, "Clear finished", self._clear_done, width=100).pack(side="right")
+        self._quiet(head, "Clear all", self._clear_all, width=80).pack(side="right")
         q = self._card(page)
         q.pack(fill="x")
         self.queue_box = self._scroller(q, height=114)
@@ -1406,23 +1431,30 @@ class App(BaseTk):
         self._toggle_meeting()
 
     def _cancel(self):
-        self.cancel.set()
-        for j in self.jobs:
-            if j.state == "Waiting":
-                j.state = "Stopped"
-                self._update_row(j)
-        self._status("Stopping...")
+        """Stop transcribing now.
 
-    def _clear_done(self):
-        keep = []
+        The speech engine cannot be interrupted in the middle of a batch, so the worker is told to
+        stop and then let go: the queue is marked stopped straight away and the old thread exits
+        quietly on its own at its next check, without touching the list again."""
+        self.cancel.set()
+        self.worker = None
         for j in self.jobs:
             if j.state in ("Waiting", "Working"):
-                keep.append(j)
-            elif j.row:
+                j.state, j.detail = "Stopped", ""
+                self._update_row(j)
+        self._status("Stopped.", 0)
+        self._refresh_files()
+
+    def _clear_all(self):
+        """Empty the queue. Anything still being read or transcribed is stopped first.
+        Transcripts already saved as .txt files stay on disk."""
+        if any(j.state in ("Waiting", "Working") for j in self.jobs):
+            self._cancel()
+        for j in self.jobs:
+            if j.row:
                 j.row[0].destroy()
-        self.jobs = keep
-        if self.selected not in keep:
-            self.selected = keep[0] if keep else None
+        self.jobs = []
+        self.selected = None
         self._show_transcript()
         self._refresh_files()
 
@@ -1590,23 +1622,52 @@ class App(BaseTk):
             if name not in self.models:
                 self.models[name] = WhisperModel(name, device="cpu", compute_type="int8",
                                                  cpu_threads=os.cpu_count() or 4)
+            self.model_used[name] = time.time()
             return self.models[name]
+
+    # A loaded speech model holds 150 MB to 3 GB of memory. Keeping it forever made the idle app
+    # sit at a gigabyte or more, so models are released once nothing has needed them for a while
+    # and loaded again (a few seconds, from the local cache) the next time they are used.
+    FILE_MODEL_IDLE = 20          # seconds after the queue finishes
+    DICTATION_MODEL_IDLE = 300    # seconds after the last dictation
+
+    def _free_idle_models(self):
+        if not self.models or self.dictating or self.processing:
+            return
+        if self.worker is not None and self.worker.is_alive():
+            return
+        now, dictation, freed = time.time(), self._dictation_model_name(), False
+        with self.model_lock:
+            for name in list(self.models):
+                if name == dictation:
+                    if self.cfg.get("keep_model", False):
+                        continue
+                    limit = self.DICTATION_MODEL_IDLE
+                else:
+                    limit = self.FILE_MODEL_IDLE
+                if now - self.model_used.get(name, 0) > limit:
+                    del self.models[name]
+                    freed = True
+        if freed:
+            release_memory()
 
     def _start_worker(self):
         if self.worker and self.worker.is_alive():
             return
         self._save_prefs()
-        self.cancel.clear()
+        self.cancel = threading.Event()              # one per worker, so an abandoned worker stays stopped
         preset = dict(SPEEDS[self.speed.get()])
         chosen = MODELS.get(self.cfg.get("file_model", FILE_MODEL_AUTO))
         if chosen:
             preset["model"] = chosen
-        self.worker = threading.Thread(target=self._work, args=(preset, LANGUAGES.get(self.lang_var.get())),
-                                       daemon=True)
+        self.worker = threading.Thread(target=self._work, daemon=True,
+                                       args=(preset, LANGUAGES.get(self.lang_var.get()), self.cancel))
         self.worker.start()
         self._refresh_files()
 
-    def _work(self, preset, language):
+    def _work(self, preset, language, cancel):
+        """Transcribe waiting files one by one. Once `cancel` is set this thread has been let go by
+        _cancel(): it must stop at the next check and post nothing more to the interface."""
         from faster_whisper import BatchedInferencePipeline
 
         put = self.events.put
@@ -1616,27 +1677,32 @@ class App(BaseTk):
             if preset["batched"]:
                 model = BatchedInferencePipeline(model)
         except Exception as e:
-            put(("error", "Speech model", f"{type(e).__name__}: {e}"))
-            put(("finished", "Could not load the speech model."))
+            if not cancel.is_set():
+                put(("error", "Speech model", f"{type(e).__name__}: {e}"))
+                put(("finished", "Could not load the speech model."))
             return
-        while not self.cancel.is_set():
+        while not cancel.is_set():
             job = next((j for j in self.jobs if j.state == "Waiting"), None)
             if not job:
                 break
             job.state, job.pct, job.detail, job.lines = "Working", 0.0, "reading...", []
             put(("job", job))
             try:
-                audio = load_audio(job.path)
+                audio = load_audio(job.path, should_stop=cancel.is_set)
                 total = max(len(audio) / RATE, 1.0)
                 kw = dict(language=language, vad_filter=True, beam_size=preset["beam_size"])
                 if preset["batched"]:
                     kw["batch_size"] = 8
+                if cancel.is_set():
+                    return
+                job.detail = "listening..."
+                put(("job", job))
                 segments, _info = model.transcribe(audio, **kw)
                 t0 = time.time()
                 with open(job.txt_path, "w", encoding="utf-8") as f:
                     for seg in segments:
-                        if self.cancel.is_set():
-                            break
+                        if cancel.is_set():
+                            return
                         line = f"[{stamp(seg.start)}] {seg.text.strip()}"
                         job.lines.append(line)
                         f.write(line + "\n")
@@ -1645,19 +1711,25 @@ class App(BaseTk):
                         spent = time.time() - t0
                         left = f"{stamp(spent / frac - spent)} left" if frac > 0.03 else ""
                         job.pct, job.detail = frac * 100, left
+                        self.model_used[preset["model"]] = time.time()
                         put(("line", job))
                         put(("status", f"Transcribing {job.name}  ·  {stamp(seg.end)} of {stamp(total)}"
                                        + (f"  ·  about {left}" if left else ""), frac * 100))
-                job.state, job.detail = ("Stopped", "") if self.cancel.is_set() else ("Done", "")
-                if job.state == "Done":
-                    job.pct = 100.0
+                if cancel.is_set():
+                    return
+                job.state, job.detail, job.pct = "Done", "", 100.0
+            except Cancelled:
+                return
             except Exception as e:
+                if cancel.is_set():
+                    return
                 job.state, job.detail = "Failed", ""
                 put(("error", "Transcription failed", f"{job.name}\n\n{type(e).__name__}: {e}"))
             put(("job", job))
+        if cancel.is_set():
+            return
         done = sum(j.state == "Done" for j in self.jobs)
-        put(("finished", "Stopped." if self.cancel.is_set() else
-             f"Finished. {done} transcript{'s' if done != 1 else ''} saved as .txt next to the original."))
+        put(("finished", f"Finished. {done} transcript{'s' if done != 1 else ''} saved as .txt next to the original."))
 
     # ================================================================= Notes
     def _page_notes(self, page):
@@ -2178,6 +2250,9 @@ class App(BaseTk):
         switch(row("Remove filler words", "Drops um, uh, erm from dictations."), "remove_fillers", True)
         switch(row("Sounds", "A short tone when listening starts and stops."), "sounds", True)
 
+        switch(row("Keep the dictation model in memory", "Off: memory is freed after 5 idle minutes, and the "
+                   "next dictation takes a few seconds longer to start."), "keep_model", False)
+
         self._setting_section(card, "Meetings and files")
         menu(row("Files and meetings model", "Which model transcribes recordings."),
              [FILE_MODEL_AUTO] + list(MODELS), self.cfg.get("file_model", FILE_MODEL_AUTO),
@@ -2318,6 +2393,8 @@ class App(BaseTk):
             return False
         self.dictating = True
         self.note_mode = False
+        if self._dictation_model_name() not in self.models:   # freed while idle: start loading while they talk
+            threading.Thread(target=self._preload, daemon=True).start()
         self._sound(880)
         return True
 
@@ -2517,6 +2594,8 @@ class App(BaseTk):
         self._ticks = getattr(self, "_ticks", 0) + 1
         if self._ticks % 330 == 5:
             self._cal_remind()
+        if self._ticks % 170 == 9:                   # about every 10 seconds
+            self._free_idle_models()
         if self.dictating and self.mic.elapsed() > MAX_DICTATION:
             self.hotkey.reset()
             self._finish_dictation()
@@ -2534,13 +2613,15 @@ class App(BaseTk):
         self._status(text, pct)
 
     def _on_job(self, job):
+        if job not in self.jobs:                     # cleared while the worker was still reporting
+            return
         self._update_row(job)
         if job is self.selected:
             self.t_meta.configure(text=self._meta(job))
         self._refresh_files()
 
     def _on_line(self, job):
-        if job is not self.selected:
+        if job is not self.selected or job not in self.jobs or job.state != "Working":
             return
         self._update_row(job)
         new = job.lines[self.shown:]

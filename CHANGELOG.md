@@ -3,6 +3,19 @@
 Notable changes to Gist Flow. The format follows [Keep a Changelog](https://keepachangelog.com/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Stop now takes effect at once in the file queue, including while a recording is still being
+  read or the speech engine is in the middle of a batch. Before, it was only noticed between
+  pieces of transcribed text.
+- "Clear finished" is now "Clear all": it stops anything in progress and empties the queue.
+  Transcripts already saved as .txt files are kept.
+- Memory: speech models are released when idle (the files model about 20 seconds after the queue
+  finishes, the dictation model after 5 idle minutes) instead of staying loaded for as long as the
+  app is open. A new setting, "Keep the dictation model in memory", keeps the old behaviour for
+  dictation.
+
 ## [0.1.0] - 2026-12-16
 
 First public release.
