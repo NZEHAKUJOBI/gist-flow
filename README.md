@@ -55,8 +55,8 @@ No GPU is needed. Everything runs on the CPU.
 ## Install and run from source
 
 ```bat
-git clone <this repository>
-cd <the folder>
+git clone https://github.com/NZEHAKUJOBI/gist-flow.git
+cd gist-flow
 py -3.12 -m venv venv
 venv\Scripts\python.exe -m pip install -r requirements.txt
 venv\Scripts\python.exe app.py
